@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible problem with Network Tool.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For questions, please use [Discussions](https://github.com/jchamlin/NetworkTool/discussions).
+        Remove private network details, computer names and identifiers. Do not attach registry exports.
+  - type: input
+    id: environment
+    attributes:
+      label: Network Tool version and Windows build
+      placeholder: Network Tool 1.0.0, Windows 11 x64
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include which type of adapter or profile was selected.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual behavior
+      description: Include any error message after removing private information.
+    validations:
+      required: true
