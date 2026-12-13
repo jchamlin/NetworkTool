@@ -12,6 +12,11 @@
     <SelfContained>false</SelfContained>
     <DebugType>embedded</DebugType>
     <NuGetAudit>false</NuGetAudit>
+    <Product>Network Tool</Product>
+    <Company>Technology Partners LLC</Company>
+    <Copyright>Copyright (c) 2026 Technology Partners LLC</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Version>1.0.0</Version>
     <NoWarn>$(NoWarn);WFO5001</NoWarn>
   </PropertyGroup>

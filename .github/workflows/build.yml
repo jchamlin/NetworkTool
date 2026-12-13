@@ -23,3 +23,24 @@ jobs:
       - name: Build solution and publish Windows x64 executable
         shell: pwsh
         run: ./build.ps1
+      - name: Check product identity and prepare the unsigned executable
+        shell: pwsh
+        run: |
+          [xml]$project = Get-Content -LiteralPath 'src/NetworkTool/Network Tool.csproj' -Raw
+          $version = $project.Project.PropertyGroup.Version
+          $exe = Get-Item -LiteralPath 'artifacts/publish/Network Tool.exe'
+          $info = $exe.VersionInfo
+          if (!$version -or $info.ProductName -cne 'Network Tool' -or $info.ProductVersion -cne $version -or $info.CompanyName -cne 'Technology Partners LLC') {
+            throw "Unexpected product metadata for Network Tool $version"
+          }
+          Copy-Item -LiteralPath $exe.FullName -Destination 'artifacts/NetworkTool.exe'
+          Get-FileHash -LiteralPath 'artifacts/NetworkTool.exe' -Algorithm SHA256 | Format-List
+      - name: Save unsigned build for review
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jchamlin/NetworkTool'
+        id: unsigned
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: NetworkTool-unsigned
+          path: artifacts/NetworkTool.exe
+          if-no-files-found: error
+          retention-days: 14

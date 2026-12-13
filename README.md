@@ -4,6 +4,8 @@ A native Windows desktop app for exploring network adapters, saved network profi
 
 **[Download NetworkTool.exe for Windows x64](https://github.com/jchamlin/NetworkTool/releases/latest/download/NetworkTool.exe)** · [All releases and checksums](https://github.com/jchamlin/NetworkTool/releases) · [Discussions](https://github.com/jchamlin/NetworkTool/discussions)
 
+[Code signing policy](CODE_SIGNING.md) · [Privacy policy](PRIVACY.md) · [MIT license](LICENSE)
+
 ![Network Tool showing one active adapter and two previously used adapters for a sample network](docs/sample-view.png)
 
 *The screenshot uses fictional records.*
@@ -61,6 +63,10 @@ Renaming a network profile changes its local Windows name. The Wi-Fi SSID, crede
 - **Delete an adapter** asks PnPUtil to uninstall the selected device instance. Windows retains the driver package, but custom settings may be lost. Reconnect the device or scan for hardware changes in Device Manager, then check its settings. Profile backups do not cover adapter removal.
 - Windows may restrict managed or absent devices. Commands that require an unavailable alias or device instance are disabled. Review the refreshed state after an error, as separate edits can succeed independently.
 
+## Remove the app
+
+Close Network Tool and delete the downloaded executable. If you no longer need the profile backups, remove `%LOCALAPPDATA%\Network Tool\Backups` from the account that ran the app. Removing the executable leaves your Windows network changes in place. The .NET Desktop Runtime may be shared by other apps.
+
 ## Build from source
 
 Use Windows 11 x64, Git, and Windows PowerShell 5.1 or PowerShell 7. The project targets `net10.0-windows` and `win-x64`. It uses the Windows Forms libraries supplied by the **[.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)** and has no third-party package dependencies. Install the x64 Desktop Runtime described above to run the published app or the UI tests.
@@ -85,3 +91,7 @@ The script builds [NetworkTool.sln](NetworkTool.sln), runs the optional tests, a
 ## Feedback
 
 [Report a bug](https://github.com/jchamlin/NetworkTool/issues/new/choose) with the app version, Windows build, and reproduction steps. [Start a discussion](https://github.com/jchamlin/NetworkTool/discussions) for questions or ideas. Remove computer names, SSIDs, addresses, and device identifiers from screenshots or logs before posting. Keep registry exports and backups private.
+
+## License
+
+Copyright © 2026 Technology Partners LLC. Network Tool is available under the [MIT license](LICENSE). Include the license and copyright notice when redistributing the app or its source.
