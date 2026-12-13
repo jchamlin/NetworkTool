@@ -13,7 +13,7 @@
     <DebugType>embedded</DebugType>
     <NuGetAudit>false</NuGetAudit>
     <Product>Network Tool</Product>
-    <Company>Technology Partners LLC</Company>
+    <Company>Technology Partners</Company>
     <Copyright>Copyright (c) 2026 Technology Partners LLC</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>

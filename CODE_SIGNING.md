@@ -8,7 +8,7 @@ The following attribution applies only to future releases signed through that pr
 
 ## Responsibilities
 
-Technology Partners LLC maintains Network Tool. The current maintainer holds all three roles.
+Technology Partners maintains Network Tool. The current maintainer holds all three roles.
 
 | Role | Member | Responsibility |
 | --- | --- | --- |

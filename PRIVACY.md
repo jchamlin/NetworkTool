@@ -1,6 +1,6 @@
 # Network Tool privacy policy
 
-Technology Partners LLC publishes Network Tool. This policy covers the Windows desktop app.
+Technology Partners publishes Network Tool. This policy covers the Windows desktop app.
 
 ## What stays on the computer
 
