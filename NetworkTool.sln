@@ -7,7 +7,7 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "NetworkTool", "NetworkTool", "{EF0516C2-B06E-87BA-8855-6742F48EF713}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Network Tool", "src\NetworkTool\Network Tool.csproj", "{CD710495-ABAE-4CA8-A838-B378BABE2A8E}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NetworkTool", "src\NetworkTool\NetworkTool.csproj", "{CD710495-ABAE-4CA8-A838-B378BABE2A8E}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
 EndProject

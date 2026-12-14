@@ -10,7 +10,8 @@ sealed partial class WindowsStore
     const string NlPolicy = @"SOFTWARE\Policies\Microsoft\Windows\Network Connections";
     const string DnsPolicy = @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
     const string Firewall = @"SOFTWARE\Policies\Microsoft\WindowsFirewall";
-    static readonly string[] Rules = [Policy, NlPolicy, DnsPolicy, Firewall, @"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy"];
+    const string DevicePolicy = @"SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions";
+    static readonly string[] Rules = [DevicePolicy, Policy, NlPolicy, DnsPolicy, Firewall, @"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy"];
     static string TextValue(string key, object? v)
     {
         if (Regex.IsMatch(key, "password|passphrase|secret|keymaterial|credentials|privatekey|psk|^MSMUserData", RegexOptions.IgnoreCase)) return "(hidden)";
@@ -46,47 +47,109 @@ sealed partial class WindowsStore
         }
         catch (Exception e) { x.Sources.Add(new(title, path, [("Read error", e.Message)])); }
     }
-    static bool Matches(Item x, string s) => s.Contains(x.Key.Id.ToString(), StringComparison.OrdinalIgnoreCase) ||
+    static bool Matches(Item x, string s) => x.IsDevice
+        ? (x.Device.Length > 0 && s.Contains(x.Device, StringComparison.OrdinalIgnoreCase)) || (x.Pnp?.InterfaceId is Guid id && s.Contains(id.ToString(), StringComparison.OrdinalIgnoreCase))
+        : s.Contains(x.Key.Id.ToString(), StringComparison.OrdinalIgnoreCase) ||
         x.Signatures.Any(sig => s.Contains(Path.GetFileName(sig.Path), StringComparison.OrdinalIgnoreCase));
-    static void Relate(Inventory data, Source source, bool global)
+    // Match one setting at a time. Other entries under the same key may
+    // concern entirely different interfaces, or the computer as a whole.
+    internal static void RoutePolicy(Inventory data, Source source)
     {
-        var key = source.Path + " " + string.Join(' ', source.Values.Select(v => v.Name + " " + v.Value));
-        bool specific = Regex.IsMatch(key, @"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{64,}", RegexOptions.IgnoreCase);
-        foreach (var x in data.Items.Values)
+        var groups = new Dictionary<List<Source>, List<(string Name, string Value)>>();
+        foreach (var value in source.Values)
         {
-            if (Matches(x, key)) x.Sources.Add(source);
-            else if (global && !specific)
+            if (value.Name.StartsWith("**", StringComparison.Ordinal)) continue;
+            string text = source.Path + " " + value.Name + " " + value.Value;
+            bool found = false;
+            foreach (var item in data.Items.Values)
             {
-                if (source.Path.Contains(@"\WindowsFirewall\", StringComparison.OrdinalIgnoreCase) &&
-                   new[] { "DomainProfile", "PrivateProfile", "PublicProfile" }.Any(p => source.Path.EndsWith(p, StringComparison.OrdinalIgnoreCase))
-                   && (x.Adapter || !source.Path.EndsWith(x.CategoryName + "Profile", StringComparison.OrdinalIgnoreCase))) continue;
-                x.Sources.Add(source with { Title = source.Title + " (shared)" });
+                if (!item.IsDevice && source.Path.Contains(@"\DeviceInstall\", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!Matches(item, text)) continue;
+                Add(item.Sources);
+                found = true;
+            }
+            if (!found) Add(data.MachineSources);
+            void Add(List<Source> target)
+            {
+                if (!groups.TryGetValue(target, out var values)) groups[target] = values = [];
+                values.Add(value);
             }
         }
+        foreach (var (destination, values) in groups) destination.Add(source with { Values = values });
     }
-    static void Walk(Inventory data, string path, string title, int depth, Section section = Section.Registry)
+
+    // Only attribute a machine registry value to a non-local GPO when the
+    // winning Resultant Set of Policy record agrees with its current data.
+    static void ReadGroupPolicies(Inventory data, List<Source> registry)
     {
+        if (registry.Count == 0) return;
         try
         {
-            using var k = Open(path); if (k == null) return;
-            if (k.ValueCount > 0) Relate(data, ReadSource(k, title, section), section == Section.Group);
-            if (depth > 0) foreach (var sub in k.GetSubKeyNames())
+            const string query = "SELECT registryKey,valueName,valueType,value,GPOID FROM RSOP_RegistryPolicySetting WHERE precedence=1 AND deleted=FALSE";
+            foreach (object row in QueryWmi(@"root\rsop\computer", query))
             {
-                if (sub is "FirewallRules" or "ConSecRules" or "AuthSets") continue;
-                Walk(data, path + @"\" + sub, title + " · " + sub, depth - 1, section);
+                if (row == null) continue;
+                string key = Field(row, "registryKey"), name = Field(row, "valueName");
+                var source = registry.FirstOrDefault(s => s.Path.Equals(@"HKEY_LOCAL_MACHINE\" + key, StringComparison.OrdinalIgnoreCase));
+                if (source == null || Property(row, "value") is not byte[] raw) continue;
+                string gpo = Field(row, "GPOID");
+                if (gpo.Length == 0 || gpo.StartsWith("Local", StringComparison.OrdinalIgnoreCase)) continue;
+                string value = PolicyValue(name, Convert.ToInt32(Property(row, "valueType")), raw);
+                if (value == "(hidden)" || !source.Values.Any(v => v.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && v.Value == value)) continue;
+                RoutePolicy(data, new(source.Title + " · " + name, source.Path + " · GPO " + gpo, [(name, value)], Section.Group));
             }
         }
         catch (Exception e)
         {
-            foreach (var i in data.Items.Values) i.Sources.Add(new(title, path, [("Read error", e.Message)], section));
+            data.MachineSources.Add(new("Group Policy lookup", @"root\rsop\computer", [("Verification unavailable", e.Message)]));
         }
     }
-    static void RelatedRegistry(Inventory data)
+
+    static string PolicyValue(string name, int type, byte[] raw)
+    {
+        object value = type switch
+        {
+            1 or 2 or 7 => Encoding.Unicode.GetString(raw).TrimEnd('\0').Replace("\0", ", "),
+            4 when raw.Length == 4 => BitConverter.ToInt32(raw),
+            11 when raw.Length == 8 => BitConverter.ToInt64(raw),
+            _ => raw
+        };
+        string text = TextValue(name, value);
+        return text.Length == 0 ? "(empty)" : text;
+    }
+    static void Walk(Inventory data, string path, string title, int depth, List<Source>? registry = null)
+    {
+        try
+        {
+            using var k = Open(path); if (k == null) return;
+            if (k.ValueCount > 0)
+            {
+                var source = ReadSource(k, title);
+                if (registry != null) registry.Add(source);
+                else
+                {
+                    string text = source.Path + " " + string.Join(' ', source.Values.Select(v => v.Name + " " + v.Value));
+                    foreach (var item in data.Items.Values.Where(i => Matches(i, text))) item.Sources.Add(source);
+                }
+            }
+            if (depth > 0) foreach (var sub in k.GetSubKeyNames())
+            {
+                if (sub is "FirewallRules" or "ConSecRules" or "AuthSets") continue;
+                Walk(data, path + @"\" + sub, title + " · " + sub, depth - 1, registry);
+            }
+        }
+        catch (Exception e)
+        {
+            data.MachineSources.Add(new(title, path, [("Read error", e.Message)]));
+        }
+    }
+    internal static void RelatedRegistry(Inventory data)
     {
         foreach (var x in data.Items.Values)
         {
+            if (x.IsDevice) continue;
             var id = x.Key.GuidText;
-            if (x.Adapter)
+            if (x.IsConnection)
             {
                 Optional(x, Tcp + @"\" + id, "IPv4 & DHCP", 1);
                 Optional(x, Sys + @"Services\Tcpip6\Parameters\Interfaces\" + id, "IPv6", 1);
@@ -116,16 +179,20 @@ sealed partial class WindowsStore
             var distinct = x.Sources.DistinctBy(s => s.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             x.Sources.Clear(); x.Sources.AddRange(distinct);
         }
-        foreach (var path in Rules) Walk(data, path, Path.GetFileName(path), path == Firewall ? 1 : 4, Section.Group);
+        var registry = new List<Source>();
+        foreach (var path in Rules) Walk(data, path, Path.GetFileName(path), path == Firewall || path == DevicePolicy ? 1 : 4, registry);
+        foreach (var source in registry)
+            RoutePolicy(data, source with { Title = source.Title + " · policy registry values (origin unverified)" });
+        ReadGroupPolicies(data, registry);
         string file = Path.Combine(Environment.SystemDirectory, @"GroupPolicy\Machine\Registry.pol");
         try
         {
             using var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            foreach (var s in ParsePolicy(stream, file)) Relate(data, s, true);
+            foreach (var s in ParsePolicy(stream, file)) RoutePolicy(data, s);
         }
         catch (FileNotFoundException) { }
         catch (DirectoryNotFoundException) { }
-        catch (Exception e) { foreach (var x in data.Items.Values) x.Sources.Add(new("Local computer policy", file, [("Read error", e.Message)], Section.Local)); }
+        catch (Exception e) { data.MachineSources.Add(new("Local computer policy", file, [("Read error", e.Message)])); }
     }
     // Registry.pol stores UTF-16 delimiters around binary length-prefixed data (MS-GPREG).
     internal static IEnumerable<Source> ParsePolicy(Stream stream, string file)
@@ -145,15 +212,14 @@ sealed partial class WindowsStore
             Expect('['); string key = Field(); Expect(';'); string name = Field(); Expect(';');
             int type = r.ReadInt32(); Expect(';'); int size = r.ReadInt32(); Expect(';');
             if (size < 0 || size > stream.Length - stream.Position) throw new InvalidDataException("Invalid policy length.");
-            if (!Rules.Any(p => key.Equals(p, StringComparison.OrdinalIgnoreCase) || key.StartsWith(p + @"\", StringComparison.OrdinalIgnoreCase)) ||
+            if (name.StartsWith("**", StringComparison.Ordinal) || !Rules.Any(p => key.Equals(p, StringComparison.OrdinalIgnoreCase) || key.StartsWith(p + @"\", StringComparison.OrdinalIgnoreCase)) ||
                 key.Contains(@"\FirewallRules", StringComparison.OrdinalIgnoreCase) || size > 1048576)
             {
                 stream.Seek(size, SeekOrigin.Current); Expect(']'); continue;
             }
             byte[] raw = r.ReadBytes(size); Expect(']');
             if (!results.TryGetValue(key, out var s)) results[key] = s = new(Path.GetFileName(key), file + "  →  HKLM\\" + key, [], Section.Local);
-            object value = type switch { 1 or 2 or 7 => Encoding.Unicode.GetString(raw).TrimEnd('\0').Replace("\0", ", "), 4 when size == 4 => BitConverter.ToInt32(raw), _ => raw };
-            s.Values.Add((name, TextValue(name, value)));
+            s.Values.Add((name, PolicyValue(name, type, raw)));
         }
         return results.Values;
     }

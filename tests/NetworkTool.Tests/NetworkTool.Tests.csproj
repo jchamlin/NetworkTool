@@ -12,6 +12,6 @@
     <NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/NetworkTool/Network Tool.csproj" />
+    <ProjectReference Include="../../src/NetworkTool/NetworkTool.csproj" />
   </ItemGroup>
 </Project>

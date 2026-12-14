@@ -41,7 +41,7 @@ try {
         & '.\tests\NetworkTool.Tests\bin\Release\net10.0-windows\win-x64\NetworkTool.Tests.exe'
         if ($LASTEXITCODE -ne 0) { throw 'Test failure.' }
     }
-    & $dotnet publish '.\src\NetworkTool\Network Tool.csproj' -c Release -p:UseSharedCompilation=false -p:DebugType=none -p:PublishSingleFile=true -p:EnableSingleFileAnalyzer=false --self-contained false -o '.\artifacts\publish'
+    & $dotnet publish '.\src\NetworkTool\NetworkTool.csproj' -c Release -p:UseSharedCompilation=false -p:DebugType=none -p:PublishSingleFile=true -p:EnableSingleFileAnalyzer=false --self-contained false -o '.\artifacts\publish'
     if ($LASTEXITCODE -ne 0) { throw 'Publish failed. Close any running copy before rebuilding.' }
-    Write-Host "Ready: $PSScriptRoot\artifacts\publish\Network Tool.exe"
+    Write-Host "Ready: $PSScriptRoot\artifacts\publish\NetworkTool.exe"
 } finally { Pop-Location }

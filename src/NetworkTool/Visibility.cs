@@ -1,32 +1,69 @@
-using System.Text.Json;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 namespace NetworkTool;
 
 sealed partial class WindowsStore
 {
-    static dynamic Folder()
+    // The shell folder and its items hold a snapshot of connection state.
+    // Release the collection and every entry as soon as the operation ends.
+    static void WithConnections(Action<List<(string Name, object Entry)>> use)
     {
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true)!)!;
-        return shell.NameSpace(49); // ssfCONNECTIONS
-    }
-    public static void Properties(Item x)
-    {
-        Check(x);
-        foreach (dynamic entry in Folder().Items())
+        object? folder = null, items = null;
+        var entries = new List<(string, object)>();
+        try
         {
-            if (!string.Equals((string)entry.Name, x.Name, StringComparison.OrdinalIgnoreCase)) continue;
-            entry.InvokeVerb("properties"); return;
+            folder = shell.NameSpace(49); // ssfCONNECTIONS
+            items = ((dynamic)folder).Items();
+            int count = ((dynamic)items).Count;
+            for (int i = 0; i < count; i++)
+            {
+                dynamic entry = ((dynamic)items).Item(i);
+                if (entry == null) continue;
+                entries.Add(((string)entry.Name, (object)entry));
+            }
+            use(entries);
         }
-        throw new InvalidOperationException("This adapter is no longer in Network Connections. Press F5.");
+        finally
+        {
+            foreach (var (_, entry) in entries) Marshal.ReleaseComObject(entry);
+            if (items != null) Marshal.ReleaseComObject(items);
+            if (folder != null) Marshal.ReleaseComObject(folder);
+            Marshal.ReleaseComObject(shell);
+        }
     }
-    static void Visibility(Inventory data)
+    internal static void Visibility(Inventory data, NetworkInterface[]? interfaces = null, Action<string>? step = null)
     {
         try
         {
-            var folder = Folder();
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (dynamic entry in folder.Items()) names.Add((string)entry.Name);
-            foreach (var x in data.Sorted(Kind.Adapter)) x.ShellListed = names.Contains(x.Name);
+            var icons = new Dictionary<string, byte[]?>(StringComparer.OrdinalIgnoreCase);
+            var menus = new Dictionary<string, ConnectionAction[]>(StringComparer.OrdinalIgnoreCase);
+            WithConnections(entries =>
+            {
+                foreach (var (name, entry) in entries)
+                {
+                    // Read canonical verbs alongside icons on the inventory thread.
+                    // No COM objects or menu handles escape the folder enumeration.
+                    if (icons.ContainsKey(name)) menus.Remove(name); // Ambiguous name.
+                    else
+                    {
+                        try
+                        {
+                            WithMenu(entry, 0, (context, menu) =>
+                                menus[name] = Commands(context, menu).Select(c => c.Action).ToArray());
+                        }
+                        catch (Exception e) { data.Warnings.Add($"{name} menu: {e.Message}"); }
+                    }
+                    try { icons[name] = ConnectionIcon(entry); }
+                    catch (Exception) { icons[name] = null; } // Fall back to a local glyph.
+                }
+            });
+            foreach (var x in data.Sorted(Kind.Connection))
+            {
+                x.ShellListed = icons.TryGetValue(x.Name, out var icon);
+                x.ShellIcon = icon;
+                x.Menu = menus.GetValueOrDefault(x.Name) ?? [];
+            }
         }
         catch (Exception e) { data.Warnings.Add("Network Connections: " + e.Message); }
         try
@@ -44,32 +81,73 @@ sealed partial class WindowsStore
             data.LiveKnown = true;
         }
         catch (Exception e) { data.Warnings.Add("Network List Manager: " + e.Message); }
+        step?.Invoke("Shell and networks");
+        var suffixes = new List<string>();
+        var autoDoh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            const string cmd = @"$ErrorActionPreference='Stop';Get-NetAdapter -IncludeHidden | Select-Object InterfaceGuid,Hidden,Virtual,HardwareInterface,InterfaceAdminStatus | ConvertTo-Json -Compress";
-            var txt = Run(@"WindowsPowerShell\v1.0\powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd]);
-            using var doc = JsonDocument.Parse(txt.StartsWith('[') ? txt : "[" + txt + "]");
-            foreach (var row in doc.RootElement.EnumerateArray())
+            foreach (object row in QueryWmi(@"root\StandardCimv2", "SELECT SuffixSearchList FROM MSFT_DNSClientGlobalSetting"))
+                if (Property(row, "SuffixSearchList") is Array names) suffixes.AddRange(names.OfType<string>());
+        }
+        catch (COMException) { } // Optional resolver providers vary by Windows version.
+        try
+        {
+            foreach (object row in QueryWmi(@"root\StandardCimv2", "SELECT ServerAddress, AutoUpgrade FROM MSFT_DNSClientDohServerAddress"))
+                if (Property(row, "AutoUpgrade") is true) autoDoh.Add(Field(row, "ServerAddress"));
+        }
+        catch (COMException) { }
+        try
+        {
+            foreach (object row in QueryWmi(@"root\StandardCimv2",
+                "SELECT InterfaceGuid, Hidden, Virtual, HardwareInterface, InterfaceAdminStatus, MediaConnectState, " +
+                "InterfaceOperationalStatus, ReceiveLinkSpeed, TransmitLinkSpeed, DriverVersionString, InterfaceType FROM MSFT_NetAdapter", includeHidden: true))
             {
-                if (!Guid.TryParse(row.GetProperty("InterfaceGuid").ToString(), out var id) ||
-                    !data.Items.TryGetValue(new Key(Kind.Adapter, id), out var x)) continue;
+                if (!Guid.TryParse(Field(row, "InterfaceGuid"), out var id) ||
+                    !data.Items.TryGetValue(new Key(Kind.Connection, id), out var x)) continue;
+                if (x.Vpn) continue;
+                if (Field(row, "InterfaceType") == "71") x.Type = "Wi-Fi";
+                if (long.TryParse(Field(row, "ReceiveLinkSpeed"), out var rx) &&
+                    long.TryParse(Field(row, "TransmitLinkSpeed"), out var tx))
+                    x.DuplexRate = LinkSpeed(rx, tx);
+                if (x.Driver == "") x.Driver = Field(row, "DriverVersionString");
                 x.Installed = true;
-                if (bool.TryParse(row.GetProperty("Hidden").ToString(), out var hidden)) x.Hidden = hidden;
-                x.Role = row.GetProperty("Virtual").ToString() == "True" ? "Virtual" : row.GetProperty("HardwareInterface").ToString() == "True" ? "Hardware" : "Software";
-                if (row.GetProperty("InterfaceAdminStatus").ToString() == "2") { x.Disabled = true; x.State = "Disabled"; }
+                if (bool.TryParse(Field(row, "Hidden"), out var hidden)) x.Hidden = hidden;
+                x.Role = Field(row, "Virtual") == "True" ? "Virtual" : Field(row, "HardwareInterface") == "True" ? "Hardware" : "Software";
+                var admin = Field(row, "InterfaceAdminStatus");
+                var media = Field(row, "MediaConnectState");
+                x.AdminKnown = admin is "1" or "2";
+                if (x.Device != "" && CM_Locate_DevNode(out uint device, x.Device, 0) == 0)
+                {
+                    x.Present = true;
+                    x.Manufacturer = DeviceManufacturer(device);
+                }
+                // A present but disabled NIC can report operational status 'Not Present'.
+                if (admin == "2" || x.Disabled) { x.Disabled = true; x.Online = false; x.State = "Disabled"; }
+                else if (media == "2") { x.Online = false; x.State = "Disconnected"; }
+                else if (media == "1" && Field(row, "InterfaceOperationalStatus") == "1")
+                { x.Online = true; x.State = "Connected"; }
             }
         }
         catch (Exception e) { data.Warnings.Add("Adapter visibility: " + e.Message); }
+        step?.Invoke("Adapter and DNS");
         foreach (var x in data.Items.Values) Describe(x, data.LiveKnown);
+        if (data.Items.Values.Any(x => x.Connected))
+            ReadConnectionDetails(data, interfaces ?? NetworkInterface.GetAllNetworkInterfaces(), suffixes, autoDoh);
     }
     internal static void Describe(Item x, bool liveKnown)
     {
-        if (!x.Adapter)
+        if (!x.IsConnection)
         {
             (x.Visibility, x.Why) = x.NlmListed == false ? ("Registry only", "Windows did not enumerate this saved ID. The registry does not identify why.") :
                 x.Online ? ("Connected", "Shown in the connected networks view.") :
                 !liveKnown ? ("Unknown", "Windows connection status was unavailable.") :
                 ("Disconnected", "The connected-only view omits saved networks until they reconnect. Show All Networks includes disconnected profiles.");
+            return;
+        }
+        if (x.Vpn)
+        {
+            x.Visibility = x.ShellListed switch { true => "Visible", false => "Not listed", _ => "Unknown" };
+            x.Why = "Windows manages this VPN connection separately from saved network profiles.";
             return;
         }
         bool flagged = (x.Flags.GetValueOrDefault() & 8) != 0;

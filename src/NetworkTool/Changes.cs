@@ -30,17 +30,21 @@ sealed partial class WindowsStore
     }
     static void Check(Item item)
     {
+        if (item.IsDevice) throw new ArgumentException("Use a device command for network adapters.");
         var id = item.Key.GuidText;
-        using var k = Open(item.Adapter ? Connections + @"\" + id + @"\Connection" : Profiles + @"\" + id);
-        if (k == null || Value(k, item.Adapter ? "Name" : "ProfileName") != item.Name ||
-           (item.Adapter && !Value(k, "PnpInstanceID").Equals(item.Device, StringComparison.OrdinalIgnoreCase)))
+        using var k = Open(item.IsConnection ? Connections + @"\" + id + @"\Connection" : Profiles + @"\" + id);
+        if (k == null || Value(k, item.IsConnection ? "Name" : "ProfileName") != item.Name ||
+           (item.IsConnection && !Value(k, "PnpInstanceID").Equals(item.Device, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("The selected record has changed. Refresh and try again.");
     }
     public void Update(Item old, Change change)
     {
+        if (old.Vpn) throw new InvalidOperationException("Use Windows VPN Properties.");
         Check(old);
-        if (old.Adapter)
+        if (old.IsConnection)
         {
+            if (change.Disabled != old.Disabled && !old.CanToggle)
+                throw new InvalidOperationException("Windows cannot change the state of this adapter. Refresh and try again.");
             const string script = @"$ErrorActionPreference='Stop'
 function FindAdapter {
   $list=@(Get-NetAdapter -IncludeHidden | Where-Object { [guid]$_.InterfaceGuid -eq [guid]$env:NT_ID })
@@ -48,21 +52,42 @@ function FindAdapter {
   return $list[0]
 }
 $a=FindAdapter
+if ($env:NT_STATE -and $a.PnPDeviceID -ne $env:NT_DEVICE) { throw 'The device changed. Refresh first.' }
 if ($a.Name -cne $env:NT_BEFORE) { throw 'The adapter name has changed. Refresh first.' }
 if ($env:NT_NAME -cne $env:NT_BEFORE) { $a | Rename-NetAdapter -NewName $env:NT_NAME -Confirm:$false }
 if ($env:NT_STATE -eq 'disable') { FindAdapter | Disable-NetAdapter -Confirm:$false }
 if ($env:NT_STATE -eq 'enable') { FindAdapter | Enable-NetAdapter -Confirm:$false }";
             Run(@"WindowsPowerShell\v1.0\powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script))],
-                new() { { "NT_ID", old.Key.GuidText }, { "NT_NAME", change.Name }, { "NT_BEFORE", old.Name }, { "NT_STATE", change.Disabled == old.Disabled ? "" : change.Disabled ? "disable" : "enable" } });
+                new() { { "NT_ID", old.Key.GuidText }, { "NT_DEVICE", old.Device }, { "NT_NAME", change.Name }, { "NT_BEFORE", old.Name }, { "NT_STATE", change.Disabled == old.Disabled ? "" : change.Disabled ? "disable" : "enable" } });
             return;
         }
-        var n = Manager().GetNetwork(old.Key.Id);
+        UpdateProfile(old, change, id => Manager().GetNetwork(id));
+    }
+
+    internal static void UpdateProfile(Item old, Change change, Func<Guid, INet> getNetwork)
+    {
+        var n = getNetwork(old.Key.Id);
         if (n.GetNetworkId() != old.Key.Id || n.GetName() != old.Name)
             throw new InvalidOperationException("Windows reports a different profile. Press F5 and check policy settings.");
         if (old.Category != change.Category && (old.Category is not (0 or 1) || change.Category is not (0 or 1))) throw new InvalidOperationException("Windows manages this category.");
         if (change.Name != old.Name) n.SetName(change.Name);
         if (change.Description != old.Description) n.SetDescription(change.Description);
-        if (change.Category != old.Category) n.SetCategory(change.Category);
+        if (change.Category == old.Category) return;
+
+        // SetCategory can save a disconnected profile and still return a
+        // missing-connection HRESULT. Never retry the write or trust a cached object.
+        const int ConnectionUnavailable = unchecked((int)0x800708CA);
+        bool SavedWhileDisconnected()
+        {
+            var saved = getNetwork(old.Key.Id);
+            return saved.GetNetworkId() == old.Key.Id && !saved.Connected() &&
+                   saved.GetCategory() == change.Category && saved.GetName() == change.Name;
+        }
+        try { n.SetCategory(change.Category); }
+        catch (Exception e) when (e.HResult == ConnectionUnavailable && !old.Online && SavedWhileDisconnected())
+        {
+            // Reload still verifies the complete edit against the registry.
+        }
     }
     [DllImport("KtmW32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateTransaction(IntPtr attributes, IntPtr id, uint options, uint level, uint flags, uint timeout, string description);
@@ -72,13 +97,14 @@ if ($env:NT_STATE -eq 'enable') { FindAdapter | Enable-NetAdapter -Confirm:$fals
     static extern int RegDeleteKeyTransacted(IntPtr root, string path, uint flags, uint reserved, SafeFileHandle transaction, IntPtr extended);
     internal static List<string> DeletePaths(Item item)
     {
-        if (item.Adapter) throw new ArgumentException("Expected a network profile.");
+        if (item.Key.Kind != Kind.Network) throw new ArgumentException("Expected a network profile.");
         return item.Signatures.Select(s => s.Path).Append(Profiles + @"\" + item.Key.GuidText).ToList();
     }
     public string Delete(Item item)
     {
+        if (item.Vpn) throw new InvalidOperationException("Use the Windows VPN delete command.");
         Check(item);
-        if (item.Adapter)
+        if (item.IsConnection)
         {
             if (!item.CanDelete || item.Device.StartsWith('/') || item.Device.Contains('*') || !item.Device.Contains('\\'))
                 throw new InvalidOperationException("No unique Plug and Play instance was found.");

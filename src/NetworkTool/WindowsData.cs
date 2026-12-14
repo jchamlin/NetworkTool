@@ -1,8 +1,6 @@
 using Microsoft.Win32;
-using System.Diagnostics.Eventing.Reader;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
-using System.Xml.Linq;
 
 namespace NetworkTool;
 
@@ -64,7 +62,7 @@ sealed partial class WindowsStore : IStore
     const string Drivers = Sys + @"Control\Class\" + Class;
     const string Connections = Sys + @"Control\Network\" + Class;
     const string Tcp = Sys + @"Services\Tcpip\Parameters\Interfaces";
-    static INlm Manager() => (INlm)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"), true)!)!;
+    internal static INlm Manager() => (INlm)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"), true)!)!;
     static RegistryKey? Open(string path) => Registry.LocalMachine.OpenSubKey(path);
     static string Value(RegistryKey? r, string name) => r?.GetValue(name)?.ToString() ?? "";
     static string[] Sub(string path) { using var k = Open(path); return k?.GetSubKeyNames() ?? []; }
@@ -73,7 +71,9 @@ sealed partial class WindowsStore : IStore
     {
         if (o is not byte[] b || b.Length != 16) return null;
         int n(int i) => BitConverter.ToUInt16(b, i * 2);
-        try { return new DateTime(n(0), n(1), n(3), n(4), n(5), n(6), n(7), DateTimeKind.Utc).ToLocalTime(); }
+        // NetworkList stores local wall time as SYSTEMTIME without a time zone.
+        // Field 2 is the day of the week. Preserve the recorded date even across DST.
+        try { return new DateTime(n(0), n(1), n(3), n(4), n(5), n(6), n(7), DateTimeKind.Unspecified); }
         catch (ArgumentOutOfRangeException) { return null; }
     }
     static IEnumerable<string> SignaturePaths()
@@ -90,7 +90,16 @@ sealed partial class WindowsStore : IStore
         if (!data.Items.TryGetValue(key, out var x)) data.Items[key] = x = new Item(key, "");
         return x;
     }
+    internal Action<string>? ReadStep { get; init; }
     public Inventory Read()
+    {
+        // F5 and explicit edits must refresh even state-independent commands
+        // such as a VPN's default-connection setting.
+        corrections.Clear();
+        return ReadChanges();
+    }
+
+    public Inventory ReadChanges()
     {
         var data = new Inventory();
         foreach (var id in Sub(Profiles))
@@ -117,7 +126,7 @@ sealed partial class WindowsStore : IStore
         {
             using var k = Open(Cards + @"\" + n);
             if (k == null || !Guid.TryParse(Value(k, "ServiceName"), out var id)) continue;
-            var x = Ensure(data, Kind.Adapter, id);
+            var x = Ensure(data, Kind.Connection, id);
             x.Hardware = Value(k, "Description");
             Capture(x, k, "Network card " + n);
         }
@@ -125,7 +134,7 @@ sealed partial class WindowsStore : IStore
         {
             using var k = Open(Drivers + @"\" + n);
             if (k == null || !Guid.TryParse(Value(k, "NetCfgInstanceId"), out var id)) continue;
-            var x = Ensure(data, Kind.Adapter, id);
+            var x = Ensure(data, Kind.Connection, id);
             x.Driver = Value(k, "DriverVersion");
             x.Flags = k.GetValue("Characteristics") as int?;
             if (x.Hardware == "") x.Hardware = Value(k, "DriverDesc");
@@ -136,24 +145,26 @@ sealed partial class WindowsStore : IStore
             if (!Guid.TryParse(n, out var id)) continue;
             using var k = Open(Connections + @"\" + n + @"\Connection");
             if (k == null) continue;
-            var x = Ensure(data, Kind.Adapter, id);
+            var x = Ensure(data, Kind.Connection, id);
             x.Name = Value(k, "Name"); x.HasAlias = x.Name.Length > 0;
             x.Device = Value(k, "PnpInstanceID");
             Capture(x, k, "Connection");
         }
-        var registered = data.Sorted(Kind.Adapter).Where(a => a.HasAlias).OrderByDescending(a => a.Name.Length).ToArray();
-        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        ReadStep?.Invoke("Registry");
+        var registered = data.Sorted(Kind.Connection).Where(a => a.HasAlias).OrderByDescending(a => a.Name.Length).ToArray();
+        var interfaces = NetworkInterface.GetAllNetworkInterfaces();
+        foreach (var ni in interfaces)
         {
             if (!Guid.TryParse(ni.Id, out var id) || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
             // IP Helper also enumerates per-adapter filter layers without independent devices.
-            if (!data.Items.ContainsKey(new(Kind.Adapter, id)) &&
+            if (!data.Items.ContainsKey(new(Kind.Connection, id)) &&
                registered.FirstOrDefault(a => ni.Name.StartsWith(a.Name + "-", StringComparison.OrdinalIgnoreCase)) is Item parent)
             {
                 parent.Sources.Add(new("Filter · " + ni.Name[(parent.Name.Length + 1)..], "Windows IP Helper · " + ni.Id,
                     [("Interface", ni.Name), ("Description", ni.Description), ("State", ni.OperationalStatus.ToString()), ("Interface ID", ni.Id)]));
                 continue;
             }
-            var x = Ensure(data, Kind.Adapter, id);
+            var x = Ensure(data, Kind.Connection, id);
             if (x.Name == "") x.Name = ni.Name;
             x.Hardware = ni.Description; x.Installed = true; x.State = ni.OperationalStatus.ToString();
             if (x.State == "Down") x.State = "Disconnected";
@@ -170,7 +181,10 @@ sealed partial class WindowsStore : IStore
             }
             catch (NetworkInformationException e) { data.Warnings.Add(x.Name + ": " + e.Message); }
         }
-        foreach (var x in data.Items.Values.Where(i => i.Adapter))
+        ReadStep?.Invoke("Interfaces");
+        ReadVpnConnections(data);
+        ReadStep?.Invoke("VPN");
+        foreach (var x in data.Items.Values.Where(i => i.IsConnection))
         {
             if (x.Name == "") x.Name = x.Hardware != "" ? x.Hardware : x.Key.GuidText;
             if (x.State == "") x.State = "Not active";
@@ -189,6 +203,22 @@ sealed partial class WindowsStore : IStore
                 catch (UnauthorizedAccessException e) { x.Sources.Add(new("Plug and Play", x.Device, [("Read error", e.Message)])); }
             }
         }
+        ReadStep?.Invoke("Devices");
+        ReadConnections(data, ReadStep);
+        Visibility(data, interfaces, ReadStep);
+        RefreshStaleMenus(data);
+        ReadStep?.Invoke("Connection details");
+        ReadDevices(data);
+        ReadStep?.Invoke("Network adapters");
+        RelatedRegistry(data);
+        ReadStep?.Invoke("Related registry");
+        Wireless(data);
+        ReadStep?.Invoke("Wireless");
+        return data;
+    }
+
+    internal static void ReadConnections(Inventory data, Action<string>? step = null)
+    {
         try
         {
             var list = Manager().GetNetworkConnections();
@@ -203,23 +233,16 @@ sealed partial class WindowsStore : IStore
             data.LiveKnown = true;
         }
         catch (Exception e) { data.Warnings.Add("Live connections unavailable: " + e.Message); }
-        try
-        {
-            var q = new EventLogQuery("Microsoft-Windows-NetworkProfile/Operational", PathType.LogName, "*[System[EventID=20002]]") { ReverseDirection = true };
-            using var reader = new EventLogReader(q);
-            while (true)
-            {
-                using var ev = reader.ReadEvent(); if (ev == null) break;
-                var fields = XDocument.Parse(ev.ToXml()).Descendants().Where(v => v.Name.LocalName == "Data");
-                string? Get(string name) => fields.FirstOrDefault(v => (string?)v.Attribute("Name") == name)?.Value;
-                if (Guid.TryParse(Get("ProfileGuid"), out var p) && Guid.TryParse(Get("InterfaceGuid"), out var a)
-                   && (Get("ErrorCodev4") == "0" || Get("ErrorCodev6") == "0")) data.Link(p, a, ev.TimeCreated);
-            }
-        }
+        step?.Invoke("Live links");
+        try { new ProfileHistory(data).Read(); }
         catch (Exception e) { data.Warnings.Add("Network history unavailable: " + e.Message); }
-        Visibility(data);
-        RelatedRegistry(data);
-        Wireless(data);
-        return data;
+        MatchVpns(data);
+        step?.Invoke("Event history");
+    }
+
+    internal static void MatchVpns(Inventory data)
+    {
+        foreach (var profile in data.Items.Values.Where(x => x.Key.Kind == Kind.Network))
+            profile.VpnNames = data.Related(profile).Where(r => r.Target.Vpn && (r.Use.Current || r.Use.Direct != null)).Select(r => r.Target.Name).ToArray();
     }
 }

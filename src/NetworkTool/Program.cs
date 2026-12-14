@@ -9,10 +9,16 @@ static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        Application.SetColorMode(SystemColorMode.System);
         try
         {
-            if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
+            bool administrator = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+            if (args is [WindowsStore.MenuMode])
+            {
+                // The menu worker never requests elevation.
+                if (Console.IsInputRedirected && Console.IsOutputRedirected) WindowsStore.RunMenuRequest(administrator);
+                return;
+            }
+            if (!administrator)
             {
                 if (args.Contains("--admin")) throw new InvalidOperationException("Windows did not grant administrator access.");
                 var launch = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
@@ -20,16 +26,18 @@ static class Program
                 Process.Start(launch);
                 return;
             }
-            Application.Run(new Browser(new WindowsStore()));
+            // SetColorMode notifies other windows synchronously. A menu worker
+            // must never wait for a theme broadcast back to its own caller.
+            Application.SetColorMode(SystemColorMode.System);
+            Application.Run(new Browser(new WindowsStore(), BrowserLayout.DefaultPath));
         }
         catch (System.ComponentModel.Win32Exception e) when (e.NativeErrorCode == 1223) { }
-        catch (Exception e) { MessageBox.Show(e.Message, "Network Tool", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception e) { AppMessageBox.Show(null, e.Message, "Could not start Network Tool", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 }
 static class Style
 {
-    public static bool Dark => !SystemInformation.HighContrast &&
-        (int?)Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) == 0;
+    public static bool Dark => Application.IsDarkModeEnabled;
     public static Color Text => Dark ? Color.FromArgb(240, 240, 240) : SystemColors.WindowText;
     public static Color Paper => Dark ? Color.FromArgb(31, 31, 31) : SystemColors.Window;
     public static Color Bar => Dark ? Color.FromArgb(44, 44, 44) : SystemColors.Control;
@@ -48,44 +56,52 @@ static class Style
         return b;
     }
 }
-sealed class Editor : Form
+sealed class Editor : ThemedForm
 {
-    readonly TextBox title = new(), description = new();
-    readonly ComboBox category = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    readonly CheckBox enabledBox = new() { Text = "Enable this adapter", AutoSize = true };
+    readonly TextBox title = new ThemeText(), description = new ThemeText();
+    readonly ComboBox category = new ThemeCombo() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly CheckBox enabledBox = new ThemeCheck() { Text = "Enable this adapter", AutoSize = true };
     public Change Result => new(title.Text.Trim(), description.Text, category.SelectedIndex, !enabledBox.Checked);
     public Editor(Item item)
     {
-        Text = item.Adapter ? "Edit network adapter" : "Edit network";
+        Text = item.IsConnection ? "Edit network adapter" : "Edit network";
         FormBorderStyle = FormBorderStyle.FixedDialog; StartPosition = FormStartPosition.CenterParent; ShowInTaskbar = false;
         MinimizeBox = MaximizeBox = false;
         AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new(96, 96);
-        ClientSize = new(456, item.Adapter ? 205 : 265);
+        ClientSize = new(456, item.IsConnection ? 205 : 265);
         void Field(string name, Control control, int top)
         {
             Controls.Add(new Label { Left = 20, Top = top, Width = 416, Height = 22, Text = name });
             control.SetBounds(20, top + 22, 416, 26); Controls.Add(control);
         }
-        title.Text = item.Name; title.MaxLength = item.Adapter ? 256 : 128; title.ReadOnly = !item.CanRename;
-        Field("&Name", title, 16);
+        title.Text = item.Name; title.MaxLength = item.IsConnection ? 256 : 128; title.ReadOnly = !item.CanRename;
+        Field(item.VpnNames.Length > 0 ? "Saved profile &name (VPN connection stays unchanged)" : "&Name", title, 16);
         description.Text = item.Description; description.MaxLength = 1024;
         category.Items.AddRange(["Public", "Private", "Domain"]);
         category.SelectedIndex = item.Category is >= 0 and <= 2 ? item.Category : -1;
         category.Enabled = item.Category is 0 or 1;
         enabledBox.Checked = !item.Disabled;
-        if (!item.Adapter)
+        if (!item.IsConnection)
         {
             Field("&Description", description, 78);
             Field("Network &category", category, 140);
         }
         else
         {
-            enabledBox.Location = new Point(20, 78); enabledBox.Enabled = item.Installed || item.Disabled;
+            enabledBox.Location = new Point(20, 78); enabledBox.Enabled = item.CanToggle;
             Controls.Add(enabledBox);
             Controls.Add(new Label { Text = item.Hardware, AutoEllipsis = true, Bounds = new Rectangle(20, 107, 416, 25), ForeColor = Style.Faint });
         }
-        var save = new Button { Text = "Save", DialogResult = DialogResult.OK, Bounds = new Rectangle(240, ClientSize.Height - 50, 94, 32) };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Bounds = new Rectangle(342, ClientSize.Height - 50, 94, 32) };
+        var save = new ThemeButton { Text = "Save", DialogResult = DialogResult.OK, Bounds = new Rectangle(240, ClientSize.Height - 50, 94, 32) };
+        var cancel = new ThemeButton { Text = "Cancel", DialogResult = DialogResult.Cancel, Bounds = new Rectangle(342, ClientSize.Height - 50, 94, 32) };
         Controls.AddRange([save, cancel]); AcceptButton = save; CancelButton = cancel;
+    }
+    protected override void ApplyTheme(bool initial)
+    {
+        foreach (Control c in Controls)
+        {
+            if (c is TextBox or ComboBox) { c.BackColor = Style.Paper; c.ForeColor = Style.Text; }
+            if (c is Label { AutoEllipsis: true }) c.ForeColor = Style.Faint;
+        }
     }
 }

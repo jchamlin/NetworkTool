@@ -1,6 +1,6 @@
 # Code signing policy
 
-**Network Tool 1.0.0 is unsigned.** The project is preparing to apply for the SignPath Foundation open source program. No signing service is active. Each [release](https://github.com/jchamlin/NetworkTool/releases) identifies its signing status.
+**Network Tool 1.0.0 and 1.0.1 are unsigned.** No signing service is active. Each [release](https://github.com/jchamlin/NetworkTool/releases) identifies its signing status.
 
 The following attribution applies only to future releases signed through that program.
 

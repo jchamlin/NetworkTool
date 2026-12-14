@@ -28,7 +28,7 @@ sealed partial class WindowsStore
     static void Wireless(Inventory data)
     {
         string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Wlansvc\Profiles\Interfaces");
-        foreach (var a in data.Items.Values.Where(i => i.Adapter))
+        foreach (var a in data.Items.Values.Where(i => i.IsConnection))
         {
             string dir = Path.Combine(root, a.Key.GuidText);
             try
